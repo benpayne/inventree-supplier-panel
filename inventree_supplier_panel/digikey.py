@@ -6,6 +6,43 @@ from urllib.parse import quote
 import json
 
 
+
+def _fix_url(url):
+    """DigiKey returns some links without a scheme ("//mm.digikey.com/...")."""
+    if not url:
+        return ''
+    return 'https:' + url if url.startswith('//') else url
+
+
+_PRODUCT_TOKEN = {'token': None, 'expires': 0, 'client_id': None}
+
+
+def product_api_token(plugin):
+    """Token for DigiKey's Product Information API, from the app's client ID and secret alone.
+
+    Product lookups don't need a user sign-in, so use the client-credentials grant. Unlike the
+    refresh-token flow (needed for lists and orders) it never consumes the single-use refresh token,
+    and keeps working if the user's DigiKey sign-in lapses. Returns (token, error).
+    """
+    import time
+    client_id = plugin.get_setting('DIGIKEY_CLIENT_ID')
+    cached = _PRODUCT_TOKEN
+    if cached['token'] and cached['client_id'] == client_id and time.time() < cached['expires'] - 30:
+        return cached['token'], None
+    response = Wrappers.post_request(plugin, {
+        'client_id': client_id,
+        'client_secret': plugin.get_setting('DIGIKEY_CLIENT_SECRET'),
+        'grant_type': 'client_credentials',
+    }, 'https://api.digikey.com/v1/oauth2/token', headers={})
+    try:
+        data = response.json()
+    except Exception:
+        return None, f'DigiKey token request failed: HTTP {response.status_code}'
+    if 'access_token' not in data:
+        return None, data.get('ErrorDetails') or data.get('error_description') or str(data)[:200]
+    cached.update(token=data['access_token'], expires=time.time() + int(data.get('expires_in', 600)), client_id=client_id)
+    return cached['token'], None
+
 class Digikey():
 
     # --------------------------- get_digikey_partdata ----------------------------
@@ -19,13 +56,13 @@ class Digikey():
         print(f"  Options: {options}")
         
         part_data = {}
-        print(f"  Refreshing Digikey access token...")
-        token = Digikey.refresh_digikey_access_token(self)
-        if token['status_code'] != 200:
-            print(f"  ✗ Token refresh failed: {token['message']}")
-            part_data['error_status'] = token['message']
+        print(f"  Getting Digikey product API token...")
+        product_token, token_error = product_api_token(self)
+        if token_error:
+            print(f"  ✗ Token request failed: {token_error}")
+            part_data['error_status'] = token_error
             return part_data
-        print(f"  ✓ Token refreshed successfully")
+        print(f"  ✓ Token ready")
 
         # replace invalid characters in the partnumber
         sku = quote(sku, safe='')
@@ -34,7 +71,7 @@ class Digikey():
         print(f"  Country code: {country_code}")
         print(f"  Making GET request to: {url}")
         header = {
-            'Authorization': f"{'Bearer'} {self.get_setting('DIGIKEY_TOKEN')}",
+            'Authorization': f"Bearer {product_token}",
             'X-DIGIKEY-Client-Id': self.get_setting('DIGIKEY_CLIENT_ID'),
             'Content-Type': 'application/json',
             'X-DIGIKEY-Locale-Currency': InvenTreeSetting.get_setting('INVENTREE_DEFAULT_CURRENCY'),
@@ -110,20 +147,20 @@ class Digikey():
         print(f"  SKU: {sku}")
         
         part_data = {}
-        print(f"  Refreshing Digikey access token...")
-        token = Digikey.refresh_digikey_access_token(self)
-        if token['status_code'] != 200:
-            print(f"  ✗ Token refresh failed: {token['message']}")
-            part_data['error_status'] = token['message']
+        print(f"  Getting Digikey product API token...")
+        product_token, token_error = product_api_token(self)
+        if token_error:
+            print(f"  ✗ Token request failed: {token_error}")
+            part_data['error_status'] = token_error
             return part_data
-        print(f"  ✓ Token refreshed successfully")
+        print(f"  ✓ Token ready")
 
         # replace invalid characters in the partnumber
         sku = quote(sku, safe='')
         url = f'https://api.digikey.com/products/v4/search/{sku}/productdetails'
         country_code = self.COUNTRY_CODES[InvenTreeSetting.get_setting('INVENTREE_DEFAULT_CURRENCY')]
         header = {
-            'Authorization': f"{'Bearer'} {self.get_setting('DIGIKEY_TOKEN')}",
+            'Authorization': f"Bearer {product_token}",
             'X-DIGIKEY-Client-Id': self.get_setting('DIGIKEY_CLIENT_ID'),
             'Content-Type': 'application/json',
             'X-DIGIKEY-Locale-Currency': InvenTreeSetting.get_setting('INVENTREE_DEFAULT_CURRENCY'),
@@ -191,31 +228,22 @@ class Digikey():
         except (KeyError, TypeError):
             part_data['category'] = ''
 
-        # Extract primary photo
-        try:
-            part_data['primary_photo'] = response_json['Product'].get('PrimaryPhoto', '')
-            print(f"  Primary Photo: {part_data['primary_photo'][:60]}..." if part_data['primary_photo'] else "  No photo available")
-        except (KeyError, TypeError):
-            part_data['primary_photo'] = None
+        # Extract primary photo (Product Information v4 calls it PhotoUrl)
+        prod_info = response_json['Product']
+        part_data['primary_photo'] = _fix_url(prod_info.get('PhotoUrl') or prod_info.get('PrimaryPhoto'))
+        part_data['data_sheet_url'] = _fix_url(prod_info.get('DatasheetUrl'))
 
-        # Extract parameters
-        try:
-            part_data['parameters'] = []
-            if 'Parameters' in response_json['Product']:
-                for param in response_json['Product']['Parameters']:
-                    part_data['parameters'].append({
-                        'name': param.get('Parameter', ''),
-                        'value': param.get('Value', '')
-                    })
-            print(f"  Parameters: {len(part_data['parameters'])} found")
-        except (KeyError, TypeError):
-            part_data['parameters'] = []
+        # Extract parameters (v4: ParameterText / ValueText)
+        part_data['parameters'] = []
+        for param in prod_info.get('Parameters') or []:
+            name = param.get('ParameterText') or param.get('Parameter') or ''
+            value = param.get('ValueText') or param.get('Value') or ''
+            if name and value not in ('', '-'):
+                part_data['parameters'].append({'name': name, 'value': value})
+        print(f"  Parameters: {len(part_data['parameters'])} found")
 
-        # Extract HTSUS code
-        try:
-            part_data['htsus'] = response_json['Product'].get('HtsusCode', '')
-        except (KeyError, TypeError):
-            part_data['htsus'] = ''
+        # Extract HTSUS code (v4 keeps it under Classifications)
+        part_data['htsus'] = (prod_info.get('Classifications') or {}).get('HtsusCode') or prod_info.get('HtsusCode') or ''
 
         # Pack quantity
         if product['MinimumOrderQuantity'] == 0:

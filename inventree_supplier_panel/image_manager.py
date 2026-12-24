@@ -99,13 +99,14 @@ class ImageManager:
         print(f"[ImageManager] Downloading image from: {url}")
 
         # Encode URL properly - this is critical for URLs with special characters
-        escaped_url = quote(url, safe=':/')
+        # keep existing %-escapes: DigiKey's photo links already contain %7E, and re-quoting them gives 404
+        escaped_url = quote(url, safe=':/%?=&')
         parsed_url = urlparse(escaped_url)
 
         # Extract protocol, server host, and path
         protocol = parsed_url.scheme
         server_host = parsed_url.netloc
-        path = parsed_url.path
+        path = parsed_url.path + ('?' + parsed_url.query if parsed_url.query else '')
 
         # Create an HTTP connection to the server based on the protocol
         try:
@@ -118,7 +119,7 @@ class ImageManager:
                 return None
 
             # Send an HTTP GET request
-            conn.request('GET', path)
+            conn.request('GET', path, headers={'User-Agent': 'Mozilla/5.0'})
 
             # Get the response
             response = conn.getresponse()

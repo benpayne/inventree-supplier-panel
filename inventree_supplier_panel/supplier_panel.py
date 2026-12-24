@@ -5,7 +5,15 @@ from django.urls import re_path
 from order.api import PurchaseOrderDetail
 from order.models import PurchaseOrder, PurchaseOrderExtraLine
 from part.api import PartDetail
-from part.models import Part, PartParameter, PartParameterTemplate, PartCategory
+from part.models import Part, PartCategory
+try:
+    # InvenTree 1.2+ keeps parameters in one generic model for all object types
+    from common.models import Parameter, ParameterTemplate
+    GENERIC_PARAMETERS = True
+except ImportError:
+    from part.models import PartParameter as Parameter, PartParameterTemplate as ParameterTemplate
+    GENERIC_PARAMETERS = False
+from django.contrib.contenttypes.models import ContentType
 from plugin import InvenTreePlugin
 from plugin.mixins import UserInterfaceMixin, SettingsMixin, UrlsMixin
 from company.models import Company, ManufacturerPart, SupplierPart
@@ -20,7 +28,117 @@ from .meta_access import MetaAccess
 from .request_wrappers import Wrappers
 
 import json
+import re
 from datetime import datetime
+
+
+# ---------------------------- helpers ----------------------------------------
+def _authenticated_by_token(request):
+    """True if this request carries a valid, active InvenTree API token for the requesting user.
+
+    Browsers never add an Authorization header on their own, so a token request can't be forged by
+    another site. (request.token is only set when no earlier middleware authenticated the user.)
+    """
+    from InvenTree.middleware import get_token_from_request
+    from users.models import ApiToken
+    key = get_token_from_request(request)
+    if not key:
+        return False
+    token = ApiToken.objects.filter(key=key).first()
+    return bool(token and token.active and token.user_id == getattr(request.user, 'pk', None))
+
+
+def token_or_csrf(view):
+    """Let scripts call a view with an InvenTree API token; browser sessions still need the CSRF token.
+
+    InvenTree's middleware accepts "Authorization: Token ..." on /plugin/ URLs and marks the request
+    with request.token, but Django's CSRF check would still reject the POST. A token can't be sent by
+    a third-party page, so CSRF protection only matters for session (cookie) requests.
+    """
+    from functools import wraps
+    from django.middleware.csrf import CsrfViewMiddleware
+    from django.views.decorators.csrf import csrf_exempt
+
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        kwargs.pop('format', None)          # the optional '.json' suffix in the URL patterns
+        if not _authenticated_by_token(request):
+            rejected = CsrfViewMiddleware(lambda r: None).process_view(request, None, (), {})
+            if rejected is not None:
+                return rejected
+        return view(request, *args, **kwargs)
+    return csrf_exempt(wrapped)
+
+
+_COMPANY_SUFFIXES = re.compile(
+    r'\b(inc|incorporated|corp|corporation|co|company|llc|ltd|limited|gmbh|ag|bv|sa|plc)\b')
+
+
+def _company_key(name):
+    """Normalise a company name so 'Nexperia USA Inc.' and 'Nexperia USA' compare equal."""
+    key = re.sub(r'\(.*?\)', ' ', (name or '').lower())      # drop '(Formerly ...)' notes
+    key = _COMPANY_SUFFIXES.sub(' ', key)
+    return re.sub(r'[^a-z0-9]+', '', key)
+
+
+def find_or_create_manufacturer(name, name_map=None):
+    """Return (company, created) for a manufacturer, reusing an existing company where possible.
+
+    name_map renames supplier spellings first (e.g. 'Same Sky (Formerly CUI Devices)' -> 'CUI Devices').
+    Matching ignores case, punctuation and suffixes such as Inc./Corp./LLC. An existing company that
+    matches but is not flagged as a manufacturer is flagged rather than duplicated.
+    """
+    name = (name_map or {}).get(name, name)
+    key = _company_key(name)
+    exact = Company.objects.filter(name__iexact=name)
+    matches = list(exact) or [c for c in Company.objects.all() if key and _company_key(c.name) == key]
+    if matches:
+        company = next((c for c in matches if c.is_manufacturer), matches[0])
+        if not company.is_manufacturer:
+            company.is_manufacturer = True
+            company.save()
+        return company, False
+    return Company.objects.create(name=name, is_manufacturer=True,
+                                  description=f'Manufacturer {name}'), True
+
+
+def replace_price_breaks(supplier_part, price_breaks):
+    """Make the supplier part's price breaks exactly the supplier's current list (no duplicates)."""
+    SupplierPriceBreak.objects.filter(part=supplier_part).delete()
+    for pb in price_breaks:
+        SupplierPriceBreak.objects.create(part=supplier_part, quantity=pb['Quantity'], price=pb['Price'],
+                                          price_currency=pb.get('Currency', 'USD'))
+
+
+def set_part_parameter(part, name, value, overwrite=False):
+    """Set a parameter on a part, creating the template if needed. Returns True if a value was written."""
+    template = ParameterTemplate.objects.filter(name=name).first()
+    if template is None:
+        extra = {'model_type': ContentType.objects.get_for_model(Part)} if GENERIC_PARAMETERS else {}
+        template = ParameterTemplate.objects.create(name=name, description=f'Parameter {name}', **extra)
+    if GENERIC_PARAMETERS:
+        lookup = {'model_type': ContentType.objects.get_for_model(Part), 'model_id': part.pk, 'template': template}
+    else:
+        lookup = {'part': part, 'template': template}
+    existing = Parameter.objects.filter(**lookup).first()
+    if existing:
+        if not overwrite or existing.data == value:
+            return False
+        existing.data = value
+        existing.save()
+        return True
+    Parameter.objects.create(data=value, **lookup)
+    return True
+
+
+def find_existing_part(mpn, manufacturer, part_name):
+    """Find the InvenTree part for a manufacturer part number, falling back to the part name."""
+    if mpn:
+        mp = ManufacturerPart.objects.filter(MPN__iexact=mpn, manufacturer=manufacturer).first() \
+            or ManufacturerPart.objects.filter(MPN__iexact=mpn).first()
+        if mp:
+            return mp.part
+    return Part.objects.filter(name=part_name).first()
 
 
 class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, UrlsMixin):
@@ -116,6 +234,17 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
             'name': 'Digikey Parameter Mapping',
             'description': 'JSON mapping of Digikey parameter names to InvenTree parameter names. Format: {"Digikey Param": "InvenTree Param"}',
             'default': '{"Resistance": "Resistance", "Tolerance": "Tolerance", "Power (Watts)": "Power", "Package / Case": "Package", "Voltage - Rated": "Voltage", "Capacitance": "Capacitance", "Inductance": "Inductance"}',
+        },
+        'MANUFACTURER_NAME_MAP': {
+            'name': 'Manufacturer Name Mapping',
+            'description': 'JSON mapping of supplier manufacturer names to InvenTree company names. Format: {"Supplier Name": "InvenTree Company"}',
+            'default': '{"Same Sky (Formerly CUI Devices)": "CUI Devices"}',
+        },
+        'IMPORT_UNMAPPED_PARAMETERS': {
+            'name': 'Import Unmapped Parameters',
+            'description': 'Also import supplier parameters missing from the parameter mapping (creates a template for each new name)',
+            'default': False,
+            'validator': bool,
         },
         'IMPORT_HTSUS': {
             'name': 'Import HTSUS Codes',
@@ -319,18 +448,18 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
             re_path(r'^digikeytoken/', self.receive_authcode, name='digikeytoken'),
 
             # Now for the plugin
-            re_path(r'transfercart/(?P<pk>\d+)/', self.transfer_cart, name='transfer-cart'),
-            re_path(r'addsupplierpart(?:\.(?P<format>json))?$', self.add_supplierpart, name='add-supplierpart'),
-            re_path(r'importfullpart(?:\.(?P<format>json))?$', self.import_full_part, name='import-full-part'),
+            re_path(r'transfercart/(?P<pk>\d+)/', token_or_csrf(self.transfer_cart), name='transfer-cart'),
+            re_path(r'addsupplierpart(?:\.(?P<format>json))?$', token_or_csrf(self.add_supplierpart), name='add-supplierpart'),
+            re_path(r'importfullpart(?:\.(?P<format>json))?$', token_or_csrf(self.import_full_part), name='import-full-part'),
 
             # Digikey order import endpoints
-            re_path(r'digikeyorders/', self.get_digikey_orders, name='digikey-orders'),
-            re_path(r'importorder/(?P<pk>\d+)/', self.import_digikey_order, name='import-order'),
-            re_path(r'addextracosts/(?P<pk>\d+)/', self.add_extra_costs, name='add-extra-costs'),
+            re_path(r'digikeyorders/', token_or_csrf(self.get_digikey_orders), name='digikey-orders'),
+            re_path(r'importorder/(?P<pk>\d+)/', token_or_csrf(self.import_digikey_order), name='import-order'),
+            re_path(r'addextracosts/(?P<pk>\d+)/', token_or_csrf(self.add_extra_costs), name='add-extra-costs'),
 
             # Mouser order import endpoints
-            re_path(r'mouserorders/', self.get_mouser_orders, name='mouser-orders'),
-            re_path(r'importmouserorder/(?P<pk>\d+)/', self.import_mouser_order, name='import-mouser-order'),
+            re_path(r'mouserorders/', token_or_csrf(self.get_mouser_orders), name='mouser-orders'),
+            re_path(r'importmouserorder/(?P<pk>\d+)/', token_or_csrf(self.import_mouser_order), name='import-mouser-order'),
         ]
 
 # --------------------------- get_partdata ------------------------------------
@@ -1014,8 +1143,7 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                                          pack_quantity=data_result['pack_quantity'],
                                          description=data_result['description'],
                                          )
-        for pb in data_result['price_breaks']:
-            SupplierPriceBreak.objects.create(part=sp, quantity=pb['Quantity'], price=pb['Price'], price_currency=pb['Currency'])
+        replace_price_breaks(sp, data_result['price_breaks'])
         print(f"[ADD_SUPPLIER_PART] Success! Created supplier part.")
         return JsonResponse({"message": "OK"})
 
@@ -1085,18 +1213,18 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
             if not manufacturer_name:
                 return JsonResponse({"status": "error", "message": "No manufacturer name in API response"}, status=500)
             
-            manufacturer, created = Company.objects.get_or_create(
-                name=manufacturer_name,
-                is_manufacturer=True,
-                defaults={'description': f'Manufacturer {manufacturer_name}'}
-            )
+            try:
+                name_map = json.loads(self.get_setting('MANUFACTURER_NAME_MAP') or '{}')
+            except (TypeError, ValueError):
+                name_map = {}
+            manufacturer, created = find_or_create_manufacturer(manufacturer_name, name_map)
             print(f"[IMPORT_FULL_PART] Manufacturer: {'Created' if created else 'Found'} - {manufacturer.name} (PK: {manufacturer.pk})")
             
             # Step 2: Create or update InvenTree part (use MPN as name)
             part_name = part_data.get('MPN', sku)
             
             # Check if part already exists
-            existing_part = Part.objects.filter(name=part_name).first()
+            existing_part = find_existing_part(part_data.get('MPN'), manufacturer, part_name)
             if existing_part:
                 print(f"[IMPORT_FULL_PART] Part '{part_name}' already exists (PK: {existing_part.pk}) - UPDATING")
                 inv_part = existing_part
@@ -1107,6 +1235,9 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                     inv_part.description = new_description
                     inv_part.save()
                     print(f"[IMPORT_FULL_PART] ✓ Updated description")
+                if not inv_part.link and part_data.get('data_sheet_url'):
+                    inv_part.link = part_data['data_sheet_url'][:2000]
+                    inv_part.save()
                 
                 # Use existing part for subsequent operations
                 print(f"[IMPORT_FULL_PART] Using existing part: {inv_part.name} (PK: {inv_part.pk})")
@@ -1119,17 +1250,14 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                     active=True,
                     virtual=False,
                     component=True,
-                    purchaseable=True
+                    purchaseable=True,
+                    link=(part_data.get('data_sheet_url') or '')[:2000],
                 )
                 print(f"[IMPORT_FULL_PART] ✓ Created InvenTree part: {inv_part.name} (PK: {inv_part.pk})")
             
             # Step 3: Create or find manufacturer part
             mpn = part_data.get('MPN', '')
-            mfg_part = ManufacturerPart.objects.filter(
-                part=inv_part,
-                manufacturer=manufacturer,
-                MPN=mpn
-            ).first()
+            mfg_part = ManufacturerPart.objects.filter(part=inv_part, MPN__iexact=mpn).first()
             
             if not mfg_part:
                 mfg_part = ManufacturerPart.objects.create(
@@ -1172,13 +1300,7 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                 print(f"[IMPORT_FULL_PART] ✓ Updated supplier part: {supplier_part.SKU} (PK: {supplier_part.pk})")
             
             # Step 5: Create price breaks
-            for pb in part_data.get('price_breaks', []):
-                SupplierPriceBreak.objects.create(
-                    part=supplier_part,
-                    quantity=pb['Quantity'],
-                    price=pb['Price'],
-                    price_currency=pb.get('Currency', 'USD')
-                )
+            replace_price_breaks(supplier_part, part_data.get('price_breaks', []))
             print(f"[IMPORT_FULL_PART] ✓ Created {len(part_data.get('price_breaks', []))} price breaks")
             
             # Step 6: Upload part image (only if part doesn't have one)
@@ -1237,26 +1359,14 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                     if not param_name or not param_value:
                         continue
                     
-                    # Map parameter name using configuration
+                    # Map parameter name using configuration; unmapped names are skipped unless enabled
+                    if param_name not in param_map and not self.get_setting('IMPORT_UNMAPPED_PARAMETERS'):
+                        continue
                     mapped_name = param_map.get(param_name, param_name)
                     print(f"[IMPORT_FULL_PART] Processing parameter: '{param_name}' -> '{mapped_name}' = '{param_value}'")
                     
                     try:
-                        # Get or create PartParameterTemplate
-                        template, created = PartParameterTemplate.objects.get_or_create(
-                            name=mapped_name,
-                            defaults={'description': f'Parameter {mapped_name}'}
-                        )
-                        if created:
-                            print(f"[IMPORT_FULL_PART]   Created new template: {mapped_name}")
-                        
-                        # Create PartParameter for this part
-                        part_param, created = PartParameter.objects.get_or_create(
-                            part=inv_part,
-                            template=template,
-                            defaults={'data': param_value}
-                        )
-                        if created:
+                        if set_part_parameter(inv_part, mapped_name, param_value):
                             params_created += 1
                             print(f"[IMPORT_FULL_PART]   ✓ Created parameter: {mapped_name} = {param_value}")
                         else:
@@ -1272,21 +1382,8 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
                 if htsus_code:
                     print(f"[IMPORT_FULL_PART] Importing HTSUS code: {htsus_code}")
                     try:
-                        # Get or create HTSUS parameter template
-                        htsus_template, created = PartParameterTemplate.objects.get_or_create(
-                            name='HTSUS',
-                            defaults={'description': 'Harmonized Tariff Schedule code'}
-                        )
-                        # Create or update HTSUS parameter
-                        htsus_param, created = PartParameter.objects.update_or_create(
-                            part=inv_part,
-                            template=htsus_template,
-                            defaults={'data': htsus_code}
-                        )
-                        if created:
-                            print(f"[IMPORT_FULL_PART] ✓ Created HTSUS parameter: {htsus_code}")
-                        else:
-                            print(f"[IMPORT_FULL_PART] ✓ Updated HTSUS parameter: {htsus_code}")
+                        set_part_parameter(inv_part, 'HTSUS', htsus_code, overwrite=True)
+                        print(f"[IMPORT_FULL_PART] ✓ Set HTSUS parameter: {htsus_code}")
                     except Exception as e:
                         print(f"[IMPORT_FULL_PART] ✗ Error importing HTSUS: {e}")
                 else:
