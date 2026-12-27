@@ -574,7 +574,8 @@ class SupplierCartPanel(UserInterfaceMixin, SettingsMixin, InvenTreePlugin, Urls
         # Now we transfer the actual prices back into the PO
         for po_item in order.lines.all():
             for item in cart_data['CartItems']:
-                if po_item.part.SKU == item['SKU']:
+                # No price means the supplier didn't match the part: keep the price already on the order
+                if po_item.part.SKU == item['SKU'] and item['UnitPrice']:
                     po_item.purchase_price = item['UnitPrice']
                     po_item.save()
         cart_data['message'] = 'OK'

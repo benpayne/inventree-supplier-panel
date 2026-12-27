@@ -17,6 +17,25 @@ def _fix_url(url):
 _PRODUCT_TOKEN = {'token': None, 'expires': 0, 'client_id': None}
 
 
+def select_pack_option(part):
+    """The packaging option of a MyLists part that matches the number we asked for.
+
+    MyLists reports the full reel's number in DigiKeyPartNumber even when cut tape was requested,
+    so match RequestedPartNumber first; otherwise the reel's minimum quantity and price are used.
+    """
+    quantity = part['Quantities'][0]
+    options = quantity.get('PackOptions') or []
+    for number in (part.get('RequestedPartNumber'), part['DigiKeyPartNumber']):
+        for option in options:
+            if number and option['DigiKeyPartNumber'] == number:
+                return option
+    index = quantity.get('SelectedPackOptionIndex') or 0
+    if 0 <= index < len(options):
+        return options[index]
+    # Obsolete parts have no packaging options
+    return {'CalculatedUnitPrice': 0, 'ExtendedPrice': 0, 'MinimumOrderQuantity': 1, 'PackType': 'Obsolete'}
+
+
 def product_api_token(plugin):
     """Token for DigiKey's Product Information API, from the app's client ID and secret alone.
 
@@ -405,18 +424,10 @@ class Digikey():
         for p in parts_in_list['PartsList']:
             if p['DigiKeyPartNumber'] != '':
 
-                # For an obsolete part PackOptions is empty. We set a default for the rest
-                # not to crash
-                pack_option = {}
-                pack_option['CalculatedUnitPrice'] = 0
-                pack_option['ExtendedPrice'] = 0
-                pack_option['MinimumOrderQuantity'] = 1
-                pack_option['PackType'] = 'Obsolete'
-                for pack_option in p['Quantities'][0]['PackOptions']:
-                    if pack_option['DigiKeyPartNumber'] == p['DigiKeyPartNumber']:
-                        break
+                pack_option = select_pack_option(p)
+                sku = pack_option.get('DigiKeyPartNumber') or p['DigiKeyPartNumber']
                 if pack_option['MinimumOrderQuantity'] > p['Quantities'][0]['QuantityRequested']:
-                    cart_items.append({'SKU': p['DigiKeyPartNumber'],
+                    cart_items.append({'SKU': sku,
                                        'IPN': p['CustomerReference'],
                                        'MPN': '',
                                        'Manufacturer': '',
@@ -432,7 +443,7 @@ class Digikey():
                         pack = pack_types[pack_option['PackType']]
                     except Exception:
                         pack = pack_option['PackType']
-                    cart_items.append({'SKU': p['DigiKeyPartNumber'],
+                    cart_items.append({'SKU': sku,
                                        'IPN': p['CustomerReference'],
                                        'MPN': p['ManufacturerPartNumber'],
                                        'Manufacturer': p['Manufacturer'],
